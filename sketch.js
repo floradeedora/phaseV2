@@ -29,9 +29,13 @@ let peer = null;
 let statusDiv = null;
 let viewerStatus = 'Waiting for a recording…';
 let dialTimer = null;
+let viewerConn = null;         // viewer: the live connection to the recorder
 
 const viewers = new Set();     // recorder: every phone currently connected
 let lastGifBlob = null;        // recorder: most recent clip, for phones that join late
+let lastSentBlob = null;       // recorder: blob the retry counter belongs to
+let sendAttempts = 0;
+let lastSendError = '';
 
 
 function setup() {
@@ -329,9 +333,22 @@ function setStatus(message, color) {
 
 // ── sender: push the clip to every phone that is connected ─────────
 function onViewerConnected(conn) {
+  // if this phone re-dialed, drop its stale connection so we don't send to a corpse
+  for (const old of [...viewers]) {
+    if (old !== conn && old.peer === conn.peer) {
+      try { old.close(); } catch (e) {}
+      viewers.delete(old);
+    }
+  }
+
   viewers.add(conn);
+  conn.on('open', updateViewerCount);        // channel up → refresh the "(n open)" pill
   conn.on('close', () => { viewers.delete(conn); updateViewerCount(); });
-  conn.on('error', () => { viewers.delete(conn); updateViewerCount(); });
+  conn.on('error', (e) => {
+    lastSendError = ((e && (e.message || e.type)) || 'connection error').slice(0, 40);
+    viewers.delete(conn);
+    updateViewerCount();
+  });
   updateViewerCount();
 
   // a phone that joined after the recording still gets the most recent clip
@@ -339,8 +356,26 @@ function onViewerConnected(conn) {
   if (conn.open) lateSend(); else conn.once('open', lateSend);
 }
 
+// resolves true once the data channel is actually usable, false if it never opens
+function whenOpen(conn, ms = 6000) {
+  if (!conn) return Promise.resolve(false);
+  if (conn.open) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let done = (v) => { clearTimeout(timer); resolve(v); };
+    const timer = setTimeout(() => { viewers.delete(conn); updateViewerCount(); done(false); }, ms);
+    conn.once('open', () => done(true));
+    conn.once('close', () => done(false));
+  });
+}
+
 async function sendGifTo(conn, blob) {
-  if (!conn || !conn.open) return false;
+  if (!conn) { lastSendError = 'no connection'; return false; }
+
+  if (!(await whenOpen(conn))) {             // wait instead of failing on sight
+    lastSendError = 'channel never opened';
+    return false;
+  }
+
   try {
     conn.send({ type: 'gif-meta', size: blob.size });
     const CHUNK = 64 * 1024;
@@ -348,8 +383,10 @@ async function sendGifTo(conn, blob) {
       conn.send(await blob.slice(i, i + CHUNK).arrayBuffer());
     }
     conn.send({ type: 'gif-done' });
+    lastSendError = '';
     return true;
   } catch (e) {
+    lastSendError = ((e && e.message) || String(e)).slice(0, 40);
     console.error('GIF send failed', e);
     return false;
   }
@@ -357,6 +394,7 @@ async function sendGifTo(conn, blob) {
 
 async function deliverGifToViewers(blob) {
   lastGifBlob = blob;                       // remember it — late joiners get it too
+  if (blob !== lastSentBlob) { lastSentBlob = blob; sendAttempts = 0; }
 
   if (!viewers.size) {
     setStatus('Waiting for phones… (open the page on your phone)');
@@ -369,24 +407,36 @@ async function deliverGifToViewers(blob) {
     if (await sendGifTo(conn, blob)) sent++;
   }
 
-  if (sent) {
+  if (sent === viewers.size) {
     setStatus('Sent to ' + sent + ' phone' + (sent > 1 ? 's' : '') + ' ✓', '#b8f5c0');
+    return;
+  }
+
+  // some (or all) failed — try again shortly, up to 3 attempts
+  if (++sendAttempts < 3) {
+    setStatus('Send ' + sent + '/' + viewers.size + ' — retrying… (' + lastSendError + ')');
+    setTimeout(() => deliverGifToViewers(blob), 3000);
   } else {
-    // nothing landed — the phones re-dial on close and get lastGifBlob then
-    setStatus('Send failed — waiting for phones…');
+    setStatus('Send failed: ' + lastSendError);
   }
 }
 
 function updateViewerCount() {
   if (!statusDiv || lastGifBlob) return;     // after a send, the "Sent to N ✓" stands
-  if (viewers.size) setStatus(viewers.size + ' phone' + (viewers.size > 1 ? 's' : '') + ' connected');
-  else statusDiv.hide();
+  if (!viewers.size) { statusDiv.hide(); return; }
+
+  let open = 0;
+  for (const c of viewers) if (c.open) open++;
+
+  const label = viewers.size + ' phone' + (viewers.size > 1 ? 's' : '') + ' connected';
+  // "(1 open)" tells us instantly whether the data channels are actually up
+  setStatus(open === viewers.size ? label : label + ' (' + open + ' open)');
 }
 
 function setupViewer() {
   peer = new Peer();                       // random ID — no fixed mailbox to fight over
   peer.on('open', () => {
-    viewerStatus = 'Waiting for a recording…';
+    viewerStatus = 'Dialing recorder…';
     dialRecorder();
   });
   peer.on('disconnected', () => { viewerStatus = 'Reconnecting';
@@ -410,11 +460,31 @@ function dialRecorder() {
   clearTimeout(dialTimer);
   if (!peer || peer.destroyed || !peer.open) return;
 
+  if (viewerConn) {              // a previous attempt is still hanging around
+    try { viewerConn.close(); } catch (e) {}
+    viewerConn = null;
+  }
+
   const conn = peer.connect(RECORDER_ID, { reliable: true });
+  viewerConn = conn;
   conn.gifParts = [];                       // per-connection, so a reconnect can't interleave
-  conn.on('open', () => { viewerStatus = 'Waiting for a recording…'; });
+
+  // if the channel never opens, tear it down and try again
+  const openTimer = setTimeout(() => {
+    if (viewerConn !== conn || conn.open) return;
+    viewerStatus = 'No answer — redialing…';
+    viewerConn = null;
+    try { conn.close(); } catch (e) {}
+    clearTimeout(dialTimer);
+    dialTimer = setTimeout(dialRecorder, 2000);
+  }, 8000);
+
+  conn.on('open', () => { clearTimeout(openTimer); viewerStatus = 'Connected ✓ — waiting for a recording…'; });
   conn.on('data', (data) => handleGifChunk(conn, data));
   conn.on('close', () => {                  // recorder left → keep dialing
+    clearTimeout(openTimer);
+    if (viewerConn !== conn) return;        // we closed this one ourselves — ignore
+    viewerConn = null;
     viewerStatus = 'Recorder left — reconnecting…';
     clearTimeout(dialTimer);
     dialTimer = setTimeout(dialRecorder, 3000);
