@@ -13,9 +13,9 @@ let gifURL = null;
 let isConverting = false;
 let gifWorkerURLCache = null;
 let cameraWatchdog = null;
+let torchStatus = '';        // non-empty = why the flashlight failed, shown on screen
 
 
-const VIEWER_ID = 'phase1demo-gif';                       // the fixed "mailbox" both devices agree on
 const RECORDER_ID = 'phase1demo-recorder';
 
 const MODE_PARAM = new URLSearchParams(window.location.search).get('mode');
@@ -27,9 +27,11 @@ if(VALID_MODE) localStorage.setItem('phase1demo-role', MODE_PARAM);
 
 let peer = null;
 let statusDiv = null;
-let knockTimer = null;
 let viewerStatus = 'Waiting for a recording…';
-let gifParts = [];
+let dialTimer = null;
+
+const viewers = new Set();     // recorder: every phone currently connected
+let lastGifBlob = null;        // recorder: most recent clip, for phones that join late
 
 
 function setup() {
@@ -84,6 +86,7 @@ function resolveRoleByRace() {
   let resolved = false;
   const attempt = () => {
     const lock = new Peer(RECORDER_ID);
+    lock.on('connection', onViewerConnected);   // phones dial in → track them
     lock.on('open', () => {
       if(resolved) return;
       resolved = true;
@@ -109,6 +112,8 @@ function resolveRoleByRace() {
 function ensureRecorderLock() {               // recorder always holds the lock, race or not
   if (peer && !peer.destroyed) return;        // the race already won it → skip
   const lock = new Peer(RECORDER_ID);
+  peer = lock;                               // expose it (reconnect-on-visibility needs it)
+  lock.on('connection', onViewerConnected);     // phones dial in → track them
   lock.on('open', () => {
     lock.on('disconnected', () => { try { lock.reconnect(); } catch (e) {} });  // screen locked → re-claim
   });
@@ -124,6 +129,40 @@ function loadMl5Model(createModel) {
   return new Promise((resolve) => {
     let model = createModel(() => resolve(model));
   });
+}
+
+// ── flashlight ─────────────────────────────────────────────────────
+// Preferred path: flip the torch on the very stream we record from — no
+// second camera stream, no extra permission. Falls back to p5-phone's own
+// dedicated torch stream if the browser rejects the constraint there.
+async function setTorch(on) {
+  const track = (cam && cam.videoElement && cam.videoElement.srcObject)
+    ? cam.videoElement.srcObject.getVideoTracks()[0]
+    : null;
+
+  if (track) {
+    try {
+      await track.applyConstraints({ advanced: [{ torch: !!on }] });
+      torchStatus = '';
+      return true;
+    } catch (e) {
+      if (on) torchStatus = 'track: ' + ((e && e.message) || e);
+    }
+  } else if (on) {
+    torchStatus = 'no camera track';
+  }
+
+  if (on && typeof torchOn === 'function') {           // fallback: p5-phone's stream
+    try {
+      if (await torchOn()) { torchStatus = ''; return true; }
+      torchStatus = window.torchError || 'torchOn returned false';
+    } catch (e) {
+      torchStatus = 'fallback: ' + ((e && e.message) || e);
+    }
+  } else if (!on && typeof torchOff === 'function') {
+    try { await torchOff(); } catch (e) {}             // turning off is best-effort only
+  }
+  return false;
 }
 
 function startRecording() {
@@ -143,10 +182,8 @@ function startRecording() {
   recorder.start();
   isRecording = true;
 
-  // flashlight on for the duration of the clip (skipped silently where unsupported)
-  if (window.torchEnabled && typeof isTorchSupported === 'function' && isTorchSupported()) {
-    torchOn().catch(() => {});
-  }
+  // flashlight on for the duration of the clip
+  setTorch(true);
 
   clearTimeout(recordStopTimer);
   recordStopTimer = setTimeout(stopRecording, 5000);   // the "small bit" — auto-stop
@@ -162,7 +199,7 @@ function onRecordingStopped() {
   isRecording = false;
 
   // flashlight off as soon as the clip ends — before the GIF conversion runs
-  if (typeof torchOff === 'function') torchOff().catch(() => {});
+  setTorch(false);
 
   const blob = new Blob(recordChunks, { type: recorder.mimeType || 'video/webm' });
   recordChunks = [];
@@ -243,7 +280,7 @@ async function convertToGif(sourceUrl) {
   clearMl5Loading();
   isConverting = false;
   showGifPlayback(gifURL);
-  deliverGifToViewer(gifBlob);  
+  deliverGifToViewers(gifBlob);  
 }
 
 function showGifPlayback(url) {
@@ -258,7 +295,7 @@ function showGifPlayback(url) {
   gifImage.style('background', '#000');
   gifImage.style('z-index', '40');
 
-  setStatus('Waiting for phone…'); 
+  setStatus('Waiting for phones…'); 
 
   if (cam) cam.remove();   // release the camera — light off, battery saved
   noLoop();  //stops drawing
@@ -290,62 +327,112 @@ function setStatus(message, color) {
   statusDiv.show();
 }
 
-// ── New: sender — knock until the phone answers, then send ─────────
-function deliverGifToViewer(blob) {
-  if (!peer) peer = new Peer();            // sender needs no fixed ID
+// ── sender: push the clip to every phone that is connected ─────────
+function onViewerConnected(conn) {
+  viewers.add(conn);
+  conn.on('close', () => { viewers.delete(conn); updateViewerCount(); });
+  conn.on('error', () => { viewers.delete(conn); updateViewerCount(); });
+  updateViewerCount();
 
-  const knock = () => {
-    const conn = peer.connect(VIEWER_ID, { reliable: true });
-    conn.on('open', async () => {
-      conn.send({ type: 'gif-meta', size: blob.size });
-      const CHUNK = 64 * 1024;
-      for (let i = 0; i < blob.size; i += CHUNK) {
-        conn.send(await blob.slice(i, i + CHUNK).arrayBuffer());
-      }
-      conn.send({ type: 'gif-done' });
-      setStatus('Sent to phone ✓', '#b8f5c0');
-    });
-    conn.on('close', () => setTimeout(knock, 3000));   // phone left → keep knocking
-  };
+  // a phone that joined after the recording still gets the most recent clip
+  const lateSend = () => { if (lastGifBlob) sendGifTo(conn, lastGifBlob); };
+  if (conn.open) lateSend(); else conn.once('open', lateSend);
+}
 
-    peer.on('error', (err) => {
-    if (err.type === 'peer-unavailable' && !knockTimer) {
-      setStatus('Waiting for phone… (open the page on your phone)');
-      knockTimer = setTimeout(() => { knockTimer = null; knock(); }, 3000);
+async function sendGifTo(conn, blob) {
+  if (!conn || !conn.open) return false;
+  try {
+    conn.send({ type: 'gif-meta', size: blob.size });
+    const CHUNK = 64 * 1024;
+    for (let i = 0; i < blob.size; i += CHUNK) {
+      conn.send(await blob.slice(i, i + CHUNK).arrayBuffer());
     }
-  });
+    conn.send({ type: 'gif-done' });
+    return true;
+  } catch (e) {
+    console.error('GIF send failed', e);
+    return false;
+  }
+}
 
-    if (peer.open) knock();              // peer already online → knock right now
-    else peer.once('open', knock); 
+async function deliverGifToViewers(blob) {
+  lastGifBlob = blob;                       // remember it — late joiners get it too
+
+  if (!viewers.size) {
+    setStatus('Waiting for phones… (open the page on your phone)');
+    return;
+  }
+
+  // one phone at a time — four simultaneous uploads would choke the wifi
+  let sent = 0;
+  for (const conn of [...viewers]) {
+    if (await sendGifTo(conn, blob)) sent++;
+  }
+
+  if (sent) {
+    setStatus('Sent to ' + sent + ' phone' + (sent > 1 ? 's' : '') + ' ✓', '#b8f5c0');
+  } else {
+    // nothing landed — the phones re-dial on close and get lastGifBlob then
+    setStatus('Send failed — waiting for phones…');
+  }
+}
+
+function updateViewerCount() {
+  if (!statusDiv || lastGifBlob) return;     // after a send, the "Sent to N ✓" stands
+  if (viewers.size) setStatus(viewers.size + ' phone' + (viewers.size > 1 ? 's' : '') + ' connected');
+  else statusDiv.hide();
 }
 
 function setupViewer() {
-  peer = new Peer(VIEWER_ID);              // claim the fixed mailbox
-  peer.on('open', () => { viewerStatus = 'Waiting for a recording…'; });
-  peer.on('connection', (conn) => { conn.on('data', handleGifChunk);});
+  peer = new Peer();                       // random ID — no fixed mailbox to fight over
+  peer.on('open', () => {
+    viewerStatus = 'Waiting for a recording…';
+    dialRecorder();
+  });
   peer.on('disconnected', () => { viewerStatus = 'Reconnecting';
     try { peer.reconnect(); } catch (e) {}
   });
-  peer.on('error', () => {
+  peer.on('error', (err) => {
+    if (err && err.type === 'peer-unavailable') {   // recorder not up yet → keep dialing
+      viewerStatus = 'Waiting for recorder…';
+      clearTimeout(dialTimer);
+      dialTimer = setTimeout(dialRecorder, 3000);
+      return;
+    }
     try { peer.destroy(); } catch (e) {}
     peer = null;
-    viewerStatus = 'Waiting)';
+    viewerStatus = 'Reconnecting…';
     setTimeout(setupViewer, 3000);
-  })
+  });
 }
 
-function handleGifChunk(data) {
+function dialRecorder() {
+  clearTimeout(dialTimer);
+  if (!peer || peer.destroyed || !peer.open) return;
+
+  const conn = peer.connect(RECORDER_ID, { reliable: true });
+  conn.gifParts = [];                       // per-connection, so a reconnect can't interleave
+  conn.on('open', () => { viewerStatus = 'Waiting for a recording…'; });
+  conn.on('data', (data) => handleGifChunk(conn, data));
+  conn.on('close', () => {                  // recorder left → keep dialing
+    viewerStatus = 'Recorder left — reconnecting…';
+    clearTimeout(dialTimer);
+    dialTimer = setTimeout(dialRecorder, 3000);
+  });
+}
+
+function handleGifChunk(conn, data) {
   if (data && data.type === 'gif-meta') {
-    gifParts = [];
+    conn.gifParts = [];
     viewerStatus = 'Receiving…';
   }
   else if (data && data.type === 'gif-done') {
-    const blob = new Blob(gifParts, { type: 'image/gif' });
-    gifParts = [];
+    const blob = new Blob(conn.gifParts, { type: 'image/gif' });
+    conn.gifParts = [];
     showReceivedGif(URL.createObjectURL(blob));
   }
   else if (data) {
-    gifParts.push(data);                   // ArrayBuffer chunk
+    conn.gifParts.push(data);               // ArrayBuffer chunk
   }
 }
 
@@ -453,6 +540,13 @@ function drawUI() {
   // Instructions at bottom
   textSize(14);
   text('Tap to record', width/2, height - 40);
+
+  // why the flashlight failed — only drawn when there is a problem
+  if (torchStatus) {
+    strokeWeight(0);
+    textSize(11);
+    text(('torch: ' + torchStatus).slice(0, 60), width/2, height - 16);
+  }
   pop();
 }
 
