@@ -1,7 +1,7 @@
 let cam;
 let showVideo = true;
 let cameraButton;
-let cameraSwitching = false;
+//let cameraSwitching = false;
 let lastCameraButtonPress = 0;
 
 let recorder = null;
@@ -48,8 +48,8 @@ function initRole() {
   if(ROLE === 'view'){setupViewer(); return;}
   ensureRecorderLock(); 
 
-  cam = createPhoneCamera('user', true, 'fitHeight');
-  createCameraButton();
+  cam = createPhoneCamera('environment', false, 'fitHeight');
+  //createCameraButton(); Creates flip camera button
   createRecordButton();
   createStatusDiv();
 
@@ -123,21 +123,21 @@ function loadMl5Model(createModel) {
   });
 }
 
-function createCameraButton() {
-  cameraButton = createButton('Back camera');
-  cameraButton.position(14, 14);
-  cameraButton.style('position', 'fixed');
-  cameraButton.style('z-index', '20');
-  cameraButton.style('padding', '12px 14px');
-  cameraButton.style('font-size', '15px');
-  cameraButton.style('font-weight', '700');
-  cameraButton.style('border', '0');
-  cameraButton.style('border-radius', '8px');
-  cameraButton.style('background', '#ffffff');
-  cameraButton.style('color', '#111111');
-  cameraButton.style('box-shadow', '0 4px 14px rgba(0, 0, 0, 0.25)');
-  cameraButton.mousePressed(switchCameraView);
-}
+// function createCameraButton() {
+//   cameraButton = createButton('Back camera');
+//   cameraButton.position(14, 14);
+//   cameraButton.style('position', 'fixed');
+//   cameraButton.style('z-index', '20');
+//   cameraButton.style('padding', '12px 14px');
+//   cameraButton.style('font-size', '15px');
+//   cameraButton.style('font-weight', '700');
+//   cameraButton.style('border', '0');
+//   cameraButton.style('border-radius', '8px');
+//   cameraButton.style('background', '#ffffff');
+//   cameraButton.style('color', '#111111');
+//   cameraButton.style('box-shadow', '0 4px 14px rgba(0, 0, 0, 0.25)');
+//   cameraButton.mousePressed(switchCameraView);
+// }
 
 function createRecordButton(){
   recordButton = createButton('Record');
@@ -416,28 +416,28 @@ function showPlayback() {
   recordButton.hide();
 }
 
-async function switchCameraView() {
-  lastCameraButtonPress = Date.now();
+// async function switchCameraView() {
+//   lastCameraButtonPress = Date.now();
 
-  if (!cam || cameraSwitching || isRecording) {
-    return false;
-  }
+//   if (!cam || cameraSwitching || isRecording) {
+//     return false;
+//   }
 
-  cameraSwitching = true;
-  setMl5Loading('Switching camera');
+//   cameraSwitching = true;
+//   setMl5Loading('Switching camera');
   
 
-  let useBackCamera = cam.active !== 'environment';
-  cam.mirror = !useBackCamera;
-  cam.active = useBackCamera ? 'environment' : 'user';
-  cameraButton.html(useBackCamera ? 'Front camera' : 'Back camera');
+//   let useBackCamera = cam.active !== 'environment';
+//   cam.mirror = !useBackCamera;
+//   cam.active = useBackCamera ? 'environment' : 'user';
+//   cameraButton.html(useBackCamera ? 'Front camera' : 'Back camera');
 
-  await waitForCameraReady();
+//   await waitForCameraReady();
 
-  cameraSwitching = false;
-  clearMl5Loading();
-  return false;
-}
+//   cameraSwitching = false;
+//   clearMl5Loading();
+//   return false;
+// }
 
 function waitForCameraReady() {
   return new Promise((resolve) => {
@@ -521,12 +521,12 @@ function drawUI() {
   textAlign(CENTER, TOP);
   textSize(16);
   
-  // Show status at top of screen
-  if (cameraSwitching) {
-    text('Switching camera...', width/2, 20);
-  } else if (!cam.ready) {
-    text('Starting camera...', width/2, 20);
-  }
+  // Show status at top of screen for camera switch
+  // if (cameraSwitching) {
+  //   text('Switching camera...', width/2, 20);
+  // } else if (!cam.ready) {
+  //   text('Starting camera...', width/2, 20);
+  // }
   
   // Instructions at bottom
   textSize(14);
