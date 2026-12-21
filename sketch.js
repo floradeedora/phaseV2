@@ -18,6 +18,27 @@ let torchStatus = '';        // non-empty = why the flashlight failed, shown on 
 
 const RECORDER_ID = 'phase1demo-recorder';
 
+// PeerJS's built-in ICE list leans on a TURN relay that no longer answers.
+// Extra STUN plus a live free TURN relay is what lets two phones that aren't
+// on the same network finish the handshake at all.
+const ICE_CONFIG = {
+  iceServers: [
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    {
+      urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443?transport=tcp'],
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
+    {
+      urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'],
+      username: 'peerjs',
+      credential: 'peerjsp',
+    },
+  ],
+  sdpSemantics: 'unified-plan',
+};
+
 const MODE_PARAM = new URLSearchParams(window.location.search).get('mode');
 const VALID_MODE = MODE_PARAM === 'record' || MODE_PARAM === 'view';
 let ROLE = VALID_MODE ? MODE_PARAM
@@ -32,6 +53,7 @@ let dialTimer = null;
 let viewerConn = null;         // viewer: the live connection to the recorder
 
 const viewers = new Set();     // recorder: every phone currently connected
+let viewerPoll = null;         // recorder: heartbeat that watches the channels
 let lastGifBlob = null;        // recorder: most recent clip, for phones that join late
 let lastSentBlob = null;       // recorder: blob the retry counter belongs to
 let sendAttempts = 0;
@@ -89,7 +111,7 @@ function resolveRoleByRace() {
   let attempts = 0;
   let resolved = false;
   const attempt = () => {
-    const lock = new Peer(RECORDER_ID);
+    const lock = new Peer(RECORDER_ID, { config: ICE_CONFIG });
     lock.on('connection', onViewerConnected);   // phones dial in → track them
     lock.on('open', () => {
       if(resolved) return;
@@ -115,17 +137,20 @@ function resolveRoleByRace() {
 
 function ensureRecorderLock() {               // recorder always holds the lock, race or not
   if (peer && !peer.destroyed) return;        // the race already won it → skip
-  const lock = new Peer(RECORDER_ID);
+  const lock = new Peer(RECORDER_ID, { config: ICE_CONFIG });
   peer = lock;                               // expose it (reconnect-on-visibility needs it)
   lock.on('connection', onViewerConnected);     // phones dial in → track them
   lock.on('open', () => {
     lock.on('disconnected', () => { try { lock.reconnect(); } catch (e) {} });  // screen locked → re-claim
   });
-  lock.on('error', (err) => {   
-    if (err.type !== 'unavailable-id') return;                 // stale previous session still holding it → retry
+  lock.on('error', (err) => {
     try { lock.destroy(); } catch (e) {}
     if (peer === lock) peer = null;
-    if (ROLE === 'record') setTimeout(ensureRecorderLock, 3000);
+    const type = (err && err.type) || 'unknown';
+    console.warn('recorder peer error:', type);
+    // anything transient (id taken, network blip, signalling hiccup) → try again
+    if (type === 'browser-incompatible' || type === 'invalid-id') return;
+    setTimeout(ensureRecorderLock, 3000);
   });
 }
 
@@ -354,6 +379,32 @@ function onViewerConnected(conn) {
   // a phone that joined after the recording still gets the most recent clip
   const lateSend = () => { if (lastGifBlob) sendGifTo(conn, lastGifBlob); };
   if (conn.open) lateSend(); else conn.once('open', lateSend);
+
+  startViewerPoll();
+}
+
+// watches every channel: repairs a missed "open", drops dead ones, refreshes
+// the pill so the screen shows the real ICE state while connecting
+function startViewerPoll() {
+  if (viewerPoll) return;
+  viewerPoll = setInterval(() => {
+    if (!viewers.size) { clearInterval(viewerPoll); viewerPoll = null; return; }
+
+    for (const c of [...viewers]) {
+      if (c.open) continue;
+
+      if (c.dataChannel && c.dataChannel.readyState === 'open') {
+        c._open = true;                      // PeerJS missed the event — claim it
+        c.emit('open');
+        continue;
+      }
+      if (c.peerConnection && c.peerConnection.connectionState === 'failed') {
+        viewers.delete(c);
+        try { c.close(); } catch (e) {}
+      }
+    }
+    updateViewerCount();
+  }, 1500);
 }
 
 // resolves true once the data channel is actually usable, false if it never opens
@@ -426,15 +477,22 @@ function updateViewerCount() {
   if (!viewers.size) { statusDiv.hide(); return; }
 
   let open = 0;
-  for (const c of viewers) if (c.open) open++;
+  const ice = new Set();
+  for (const c of viewers) {
+    if (c.open) { open++; continue; }
+    const pc = c.peerConnection;
+    ice.add(pc ? (pc.iceConnectionState || 'new') : 'no link');
+  }
 
   const label = viewers.size + ' phone' + (viewers.size > 1 ? 's' : '') + ' connected';
-  // "(1 open)" tells us instantly whether the data channels are actually up
-  setStatus(open === viewers.size ? label : label + ' (' + open + ' open)');
+  // "(0 open · ice: checking)" shows instantly where the handshake is stuck
+  setStatus(open === viewers.size
+    ? label
+    : label + ' (' + open + ' open · ice: ' + [...ice].join(',') + ')');
 }
 
 function setupViewer() {
-  peer = new Peer();                       // random ID — no fixed mailbox to fight over
+  peer = new Peer({ config: ICE_CONFIG });   // random ID — no fixed mailbox to fight over
   peer.on('open', () => {
     viewerStatus = 'Dialing recorder…';
     dialRecorder();
@@ -444,6 +502,11 @@ function setupViewer() {
   });
   peer.on('error', (err) => {
     if (err && err.type === 'peer-unavailable') {   // recorder not up yet → keep dialing
+      if (viewerConn) {                             // drop the dead attempt so its ICE
+        const dead = viewerConn;                    // poll stops overwriting this message
+        viewerConn = null;
+        try { dead.close(); } catch (e) {}
+      }
       viewerStatus = 'Waiting for recorder…';
       clearTimeout(dialTimer);
       dialTimer = setTimeout(dialRecorder, 3000);
@@ -469,19 +532,45 @@ function dialRecorder() {
   viewerConn = conn;
   conn.gifParts = [];                       // per-connection, so a reconnect can't interleave
 
-  // if the channel never opens, tear it down and try again
-  const openTimer = setTimeout(() => {
-    if (viewerConn !== conn || conn.open) return;
-    viewerStatus = 'No answer — redialing…';
+  // watch the handshake: shows the ICE state on screen, and gives up if it dies
+  const icePoll = setInterval(() => {
+    if (conn.open) { clearInterval(icePoll); return; }
+
+    // PeerJS can miss the channel's open event — if the pipe is up, claim it
+    if (conn.dataChannel && conn.dataChannel.readyState === 'open') {
+      conn._open = true;
+      conn.emit('open');
+      return;
+    }
+
+    const pc = conn.peerConnection;
+    const ice = pc ? (pc.iceConnectionState || 'new') : 'no link';
+    if (ice === 'failed') { giveUp('No route to recorder (ice failed)'); return; }
+    viewerStatus = 'Connecting… ice: ' + ice;
+  }, 1000);
+
+  function giveUp(why) {
+    clearInterval(icePoll);
+    clearTimeout(openTimer);
+    if (viewerConn !== conn) return;
     viewerConn = null;
+    viewerStatus = why;
     try { conn.close(); } catch (e) {}
     clearTimeout(dialTimer);
     dialTimer = setTimeout(dialRecorder, 2000);
-  }, 8000);
+  }
 
-  conn.on('open', () => { clearTimeout(openTimer); viewerStatus = 'Connected ✓ — waiting for a recording…'; });
+  // no answer in 12s → tear down and try again (ICE over cellular can be slow)
+  const openTimer = setTimeout(() => giveUp('No answer — redialing…'), 12000);
+
+  conn.on('open', () => {
+    clearInterval(icePoll);
+    clearTimeout(openTimer);
+    viewerStatus = 'Connected ✓ — waiting for a recording…';
+  });
   conn.on('data', (data) => handleGifChunk(conn, data));
   conn.on('close', () => {                  // recorder left → keep dialing
+    clearInterval(icePoll);
     clearTimeout(openTimer);
     if (viewerConn !== conn) return;        // we closed this one ourselves — ignore
     viewerConn = null;
