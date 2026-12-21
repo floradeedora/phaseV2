@@ -74,29 +74,7 @@ function debugPeerConnection(conn, label) {
   const check = () => {
     const pc = conn.peerConnection;
 
-    if (pc && !conn._iceDebugAdded) {
-  conn._iceDebugAdded = true;
-
-  pc.addEventListener('icecandidate', (event) => {
-    if (event.candidate) {
-      console.log('ICE CANDIDATE:', {
-        type: event.candidate.type,
-        protocol: event.candidate.protocol,
-        address: event.candidate.address
-      });
-    } else {
-      console.log('ICE GATHERING COMPLETE');
-    }
-  });
-
-  pc.addEventListener('icecandidateerror', (event) => {
-    console.error('ICE SERVER ERROR:', {
-      url: event.url,
-      code: event.errorCode,
-      message: event.errorText
-    });
-  });
-}
+    
 
     if (!pc) {
       console.log(label, 'PeerConnection not created yet');
@@ -452,8 +430,7 @@ function onViewerConnected(conn) {
   debugPeerConnection(conn, 'RECORDER');
   console.log('VIEWER CONNECTED:', conn.peer);
   conn.on('iceStateChanged', () => {
-  console.log(
-    'RECORDER ICE:',
+  console.log('RECORDER ICE STATE:',
     conn.peerConnection?.iceConnectionState
   );
 });
