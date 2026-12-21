@@ -47,7 +47,7 @@ function initRole() {
   cam = createPhoneCamera('environment', false, 'fitHeight');
   createStatusDiv();
 
-  enableCameraTap();
+  enablePermissionsTap(['camera', 'torch'], 'Tap to enable camera + flashlight');
 
   if(navigator.wakeLock) navigator.wakeLock.request('screen').catch(() => {});
 
@@ -143,6 +143,11 @@ function startRecording() {
   recorder.start();
   isRecording = true;
 
+  // flashlight on for the duration of the clip (skipped silently where unsupported)
+  if (window.torchEnabled && typeof isTorchSupported === 'function' && isTorchSupported()) {
+    torchOn().catch(() => {});
+  }
+
   clearTimeout(recordStopTimer);
   recordStopTimer = setTimeout(stopRecording, 5000);   // the "small bit" — auto-stop
   return false;
@@ -155,6 +160,9 @@ function stopRecording() {
 
 function onRecordingStopped() {
   isRecording = false;
+
+  // flashlight off as soon as the clip ends — before the GIF conversion runs
+  if (typeof torchOff === 'function') torchOff().catch(() => {});
 
   const blob = new Blob(recordChunks, { type: recorder.mimeType || 'video/webm' });
   recordChunks = [];
