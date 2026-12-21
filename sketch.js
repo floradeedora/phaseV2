@@ -532,10 +532,11 @@ function updateViewerCount() {
 
 function setupViewer() {
   peer = new Peer({ config: ICE_CONFIG });   // random ID — no fixed mailbox to fight over
-  peer.on('open', () => {
+  peer.on('open', (id) => {
+    console.log('VIEWER REGISTERED:', id);
     viewerStatus = 'Dialing recorder…';
     dialRecorder();
-  });
+});
   peer.on('disconnected', () => { viewerStatus = 'Reconnecting';
     try { peer.reconnect(); } catch (e) {}
   });
