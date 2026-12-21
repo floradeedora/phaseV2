@@ -560,102 +560,37 @@ function setupViewer() {
 
 function dialRecorder() {
   clearTimeout(dialTimer);
+
   if (!peer || peer.destroyed || !peer.open) return;
 
-  if (viewerConn) {              // a previous attempt is still hanging around
+  if (viewerConn) {
     try { viewerConn.close(); } catch (e) {}
     viewerConn = null;
   }
 
   const conn = peer.connect(RECORDER_ID, { reliable: true });
-  conn.on('open', () => {
-  console.log('DATA CHANNEL OPEN');
-});
 
-conn.on('error', (err) => {
-  console.error('DATA CHANNEL ERROR:', err);
-});
+  viewerConn = conn;  // PUT IT HERE
 
-conn.on('close', () => {
-  console.log('DATA CHANNEL CLOSED');
-});
-
-conn.on('iceStateChanged', (state) => {
-  console.log('ICE STATE:', state);
-});
-  viewerConn = conn;
-  setTimeout(() => {
   const pc = conn.peerConnection;
 
   if (pc) {
-    console.log('CONNECTION REPORT:', {
-      ice: pc.iceConnectionState,
-      connection: pc.connectionState,
-      signaling: pc.signalingState,
-      gathering: pc.iceGatheringState,
-      dataChannel: conn.dataChannel?.readyState
+    pc.addEventListener('iceconnectionstatechange', () => {
+      console.log('ICE:', pc.iceConnectionState);
+    });
+
+    pc.addEventListener('connectionstatechange', () => {
+      console.log('CONNECTION:', pc.connectionState);
+    });
+
+    pc.addEventListener('icegatheringstatechange', () => {
+      console.log('GATHERING:', pc.iceGatheringState);
     });
   }
-}, 5000);
-  conn.gifParts = [];                       // per-connection, so a reconnect can't interleave
 
-  // watch the handshake: shows the ICE state on screen, and gives up if it dies
-  const icePoll = setInterval(() => {
-    if (conn.open) { clearInterval(icePoll); return; }
+  conn.gifParts = [];
 
-    // PeerJS can miss the channel's open event — if the pipe is up, claim it
-    if (conn.dataChannel && conn.dataChannel.readyState === 'open') {
-      conn._open = true;
-      conn.emit('open');
-      return;
-    }
-
-    const pc = conn.peerConnection;
-    const ice = pc ? pc.iceConnectionState : 'no link';
-    const connection = pc ? pc.connectionState : 'no peer connection';
-    const signaling = pc ? pc.signalingState : 'no signaling';
-
-    viewerStatus =
-      'ICE: ' + ice +
-      ' | Connection: ' + connection +
-      ' | Signal: ' + signaling;
-
-if (ice === 'failed' || connection === 'failed') {
-  giveUp('Connection failed — redialing…');
-  return;
-}
-
-}, 1000); // CLOSE THE ICE POLLING FUNCTION
-
-  function giveUp(why) {
-    clearInterval(icePoll);
-    clearTimeout(openTimer);
-    if (viewerConn !== conn) return;
-    viewerConn = null;
-    viewerStatus = why;
-    try { conn.close(); } catch (e) {}
-    clearTimeout(dialTimer);
-    dialTimer = setTimeout(dialRecorder, 2000);
-  }
-
-  // no answer in 12s → tear down and try again (ICE over cellular can be slow)
-  const openTimer = setTimeout(() => giveUp('No answer — redialing…'), 30000);
-
-  conn.on('open', () => {
-    clearInterval(icePoll);
-    clearTimeout(openTimer);
-    viewerStatus = 'Connected ✓ — waiting for a recording…';
-  });
-  conn.on('data', (data) => handleGifChunk(conn, data));
-  conn.on('close', () => {                  // recorder left → keep dialing
-    clearInterval(icePoll);
-    clearTimeout(openTimer);
-    if (viewerConn !== conn) return;        // we closed this one ourselves — ignore
-    viewerConn = null;
-    viewerStatus = 'Recorder left — reconnecting…';
-    clearTimeout(dialTimer);
-    dialTimer = setTimeout(dialRecorder, 3000);
-  });
+  // Keep the rest of your existing dialRecorder() code here.
 }
 
 function handleGifChunk(conn, data) {
