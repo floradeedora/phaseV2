@@ -1,12 +1,7 @@
 let cam;
-let showVideo = true;
-let cameraButton;
-//let cameraSwitching = false;
-let lastCameraButtonPress = 0;
 
 let recorder = null;
 let recordChunks = [];
-let recordButton;
 let isRecording = false;
 let playBack = false;
 let recordedURL = null;
@@ -17,6 +12,7 @@ let gifImage = null;
 let gifURL = null;
 let isConverting = false;
 let gifWorkerURLCache = null;
+let cameraWatchdog = null;
 
 
 const VIEWER_ID = 'phase1demo-gif';                       // the fixed "mailbox" both devices agree on
@@ -49,8 +45,6 @@ function initRole() {
   ensureRecorderLock(); 
 
   cam = createPhoneCamera('environment', false, 'fitHeight');
-  //createCameraButton(); Creates flip camera button
-  createRecordButton();
   createStatusDiv();
 
   enableCameraTap();
@@ -59,6 +53,7 @@ function initRole() {
 
   setMl5Loading('Waiting for camera');
   cam.onReady(async () => {
+    clearTimeout(cameraWatchdog);
     setMl5Loading('Loading Camera');
     let options = {
       runtime: 'mediapipe',
@@ -67,6 +62,14 @@ function initRole() {
 
     clearMl5Loading();
   });
+
+  // camera denied or never started → say so instead of spinning forever
+  clearTimeout(cameraWatchdog);
+  cameraWatchdog = setTimeout(() => {
+    if (cam && !cam.ready) {
+      setMl5Loading('Camera blocked\nAllow camera access, then reload');
+    }
+  }, 8000);
 }
 
 function finishRole(role) {      
@@ -123,43 +126,6 @@ function loadMl5Model(createModel) {
   });
 }
 
-// function createCameraButton() {
-//   cameraButton = createButton('Back camera');
-//   cameraButton.position(14, 14);
-//   cameraButton.style('position', 'fixed');
-//   cameraButton.style('z-index', '20');
-//   cameraButton.style('padding', '12px 14px');
-//   cameraButton.style('font-size', '15px');
-//   cameraButton.style('font-weight', '700');
-//   cameraButton.style('border', '0');
-//   cameraButton.style('border-radius', '8px');
-//   cameraButton.style('background', '#ffffff');
-//   cameraButton.style('color', '#111111');
-//   cameraButton.style('box-shadow', '0 4px 14px rgba(0, 0, 0, 0.25)');
-//   cameraButton.mousePressed(switchCameraView);
-// }
-
-function createRecordButton(){
-  recordButton = createButton('Record');
-  recordButton.style('position', 'fixed');
-  recordButton.style('right', '14px');       // opposite the Back-camera button
-  recordButton.style('top', '14px');
-  recordButton.style('z-index', '20');
-  recordButton.style('padding', '12px 14px');
-  recordButton.style('font-size', '15px');
-  recordButton.style('font-weight', '700');
-  recordButton.style('border', '0');
-  recordButton.style('border-radius', '8px');
-  recordButton.style('background', '#e11d1d');
-  recordButton.style('color', '#ffffff');
-  recordButton.style('box-shadow', '0 4px 14px rgba(0, 0, 0, 0.25)');
-  recordButton.mousePressed(() => {
-    lastCameraButtonPress = Date.now();      // keeps the tap-to-toggle guard happy
-    if (isRecording) stopRecording(); else startRecording();
-    return false;
-  });
-}
-
 function startRecording() {
   if (!cam || !cam.ready || isRecording || playBack || isConverting) return false;
   const stream = cam.videoElement.srcObject;
@@ -176,7 +142,6 @@ function startRecording() {
 
   recorder.start();
   isRecording = true;
-  recordButton.html('Stop');
 
   clearTimeout(recordStopTimer);
   recordStopTimer = setTimeout(stopRecording, 5000);   // the "small bit" — auto-stop
@@ -190,7 +155,6 @@ function stopRecording() {
 
 function onRecordingStopped() {
   isRecording = false;
-  recordButton.html('Record');
 
   const blob = new Blob(recordChunks, { type: recorder.mimeType || 'video/webm' });
   recordChunks = [];
@@ -276,7 +240,6 @@ async function convertToGif(sourceUrl) {
 
 function showGifPlayback(url) {
   playBack = true;
-  showVideo = false;                        // draw() stops painting the live feed
 
   gifImage = createImg(url);                // <img> loops automatically — GIF behaviour
   gifImage.style('position', 'fixed');
@@ -287,7 +250,6 @@ function showGifPlayback(url) {
   gifImage.style('background', '#000');
   gifImage.style('z-index', '40');
 
-  recordButton.hide();
   setStatus('Waiting for phone…'); 
 
   if (cam) cam.remove();   // release the camera — light off, battery saved
@@ -397,7 +359,6 @@ function showReceivedGif(url) {
 
 function showPlayback() {
   playBack = true;
-  showVideo = false;                        // draw() stops painting the live feed
 
   playbackVideo = createElement('video');
   playbackVideo.attribute('controls', '');
@@ -413,50 +374,6 @@ function showPlayback() {
   if (cam.mirror) playbackVideo.style('transform', 'scaleX(-1)');  // match the mirrored live view
 
   playbackVideo.elt.play().catch(() => {}); // controls are there if autoplay is blocked
-  recordButton.hide();
-}
-
-// async function switchCameraView() {
-//   lastCameraButtonPress = Date.now();
-
-//   if (!cam || cameraSwitching || isRecording) {
-//     return false;
-//   }
-
-//   cameraSwitching = true;
-//   setMl5Loading('Switching camera');
-  
-
-//   let useBackCamera = cam.active !== 'environment';
-//   cam.mirror = !useBackCamera;
-//   cam.active = useBackCamera ? 'environment' : 'user';
-//   cameraButton.html(useBackCamera ? 'Front camera' : 'Back camera');
-
-//   await waitForCameraReady();
-
-//   cameraSwitching = false;
-//   clearMl5Loading();
-//   return false;
-// }
-
-function waitForCameraReady() {
-  return new Promise((resolve) => {
-    let attempts = 0;
-    let checkReady = () => {
-      if (cam && cam.ready && cam.videoElement && cam.videoElement.readyState >= 2) {
-        resolve();
-      }
-      else if (attempts > 100) {
-        resolve();
-      }
-      else {
-        attempts = attempts + 1;
-        setTimeout(checkReady, 100);
-      }
-    };
-
-    checkReady();
-  });
 }
 
 function draw() {
@@ -467,7 +384,7 @@ function draw() {
 
   if (playBack) return;
 
-  if (showVideo && cam.ready) drawPhoneCamera(cam);
+  if (cam.ready) drawPhoneCamera(cam);
   drawUI();
   
   if (isRecording) {                        // red REC dot, bottom-right
@@ -520,29 +437,22 @@ function drawUI() {
   strokeWeight(3);
   textAlign(CENTER, TOP);
   textSize(16);
-  
-  // Show status at top of screen for camera switch
-  // if (cameraSwitching) {
-  //   text('Switching camera...', width/2, 20);
-  // } else if (!cam.ready) {
-  //   text('Starting camera...', width/2, 20);
-  // }
-  
+
+  if (!cam.ready) {
+    text('Starting camera...', width/2, 20);
+  }
+
   // Instructions at bottom
   textSize(14);
-  text('Tap screen to toggle video', width/2, height - 40);
+  text('Tap to record', width/2, height - 40);
   pop();
 }
 
 function mousePressed() {
-  if (playBack) return false;
   if (ROLE === 'pending') return false;
-  if (ROLE === 'view') return false; 
-  if (Date.now() - lastCameraButtonPress < 400) {
-    return false;
-  }
+  if (ROLE === 'view') return false;
 
-  showVideo = !showVideo;
+  startRecording();      // guards itself: camera ready, not already recording/playing/converting
   return false;
 }
 
