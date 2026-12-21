@@ -559,40 +559,122 @@ function setupViewer() {
   });
 }
 
+
 function dialRecorder() {
   clearTimeout(dialTimer);
 
   if (!peer || peer.destroyed || !peer.open) return;
 
+  // Close any previous connection attempt
   if (viewerConn) {
     try { viewerConn.close(); } catch (e) {}
     viewerConn = null;
   }
 
-  const conn = peer.connect(RECORDER_ID, { reliable: true });
+  const conn = peer.connect(RECORDER_ID, {
+    reliable: true
+  });
 
-  viewerConn = conn;  // PUT IT HERE
-
-  const pc = conn.peerConnection;
-
-  if (pc) {
-    pc.addEventListener('iceconnectionstatechange', () => {
-      console.log('ICE:', pc.iceConnectionState);
-    });
-
-    pc.addEventListener('connectionstatechange', () => {
-      console.log('CONNECTION:', pc.connectionState);
-    });
-
-    pc.addEventListener('icegatheringstatechange', () => {
-      console.log('GATHERING:', pc.iceGatheringState);
-    });
-  }
-
+  viewerConn = conn;
   conn.gifParts = [];
 
-  // Keep the rest of your existing dialRecorder() code here.
+  let finished = false;
+
+  // Give the connection time to establish
+  const openTimer = setTimeout(() => {
+    if (!conn.open) {
+      giveUp('Connection timed out — redialing…');
+    }
+  }, 30000);
+
+  function giveUp(message) {
+    if (finished) return;
+    finished = true;
+
+    clearTimeout(openTimer);
+    clearInterval(icePoll);
+
+    if (viewerConn === conn) {
+      viewerConn = null;
+    }
+
+    viewerStatus = message;
+
+    try { conn.close(); } catch (e) {}
+
+    clearTimeout(dialTimer);
+    dialTimer = setTimeout(dialRecorder, 3000);
+  }
+
+  // Monitor ICE and connection states
+  const icePoll = setInterval(() => {
+    if (conn.open) {
+      clearInterval(icePoll);
+      return;
+    }
+
+    const pc = conn.peerConnection;
+
+    if (pc) {
+      console.log('ICE:', pc.iceConnectionState);
+      console.log('CONNECTION:', pc.connectionState);
+      console.log('SIGNAL:', pc.signalingState);
+
+      viewerStatus =
+        'ICE: ' + pc.iceConnectionState +
+        ' | Connection: ' + pc.connectionState;
+
+      if (
+        pc.iceConnectionState === 'failed' ||
+        pc.connectionState === 'failed'
+      ) {
+        giveUp('Connection failed — redialing…');
+      }
+    }
+  }, 1000);
+
+  // Connection successfully established
+  conn.on('open', () => {
+    if (finished) return;
+
+    clearTimeout(openTimer);
+    clearInterval(icePoll);
+
+    viewerStatus = 'Connected ✓ — waiting for recording…';
+
+    console.log('DATA CHANNEL OPEN');
+  });
+
+  // Receive GIF data
+  conn.on('data', (data) => {
+    handleGifChunk(conn, data);
+  });
+
+  // Connection closed
+  conn.on('close', () => {
+    if (finished) return;
+
+    finished = true;
+    clearTimeout(openTimer);
+    clearInterval(icePoll);
+
+    if (viewerConn === conn) {
+      viewerConn = null;
+    }
+
+    viewerStatus = 'Recorder disconnected — reconnecting…';
+
+    clearTimeout(dialTimer);
+    dialTimer = setTimeout(dialRecorder, 3000);
+  });
+
+  // Connection error
+  conn.on('error', (err) => {
+    console.error('VIEWER DATA CONNECTION ERROR:', err);
+    giveUp('Connection error — redialing…');
+  });
 }
+
 
 function handleGifChunk(conn, data) {
   if (data && data.type === 'gif-meta') {
