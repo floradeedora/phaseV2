@@ -357,8 +357,11 @@ function setStatus(message, color) {
 }
 
 // ── sender: push the clip to every phone that is connected ─────────
+
 function onViewerConnected(conn) {
-  // if this phone re-dialed, drop its stale connection so we don't send to a corpse
+  console.log('VIEWER CONNECTED:', conn.peer);
+
+  // Remove stale connections from the same phone
   for (const old of [...viewers]) {
     if (old !== conn && old.peer === conn.peer) {
       try { old.close(); } catch (e) {}
@@ -367,45 +370,73 @@ function onViewerConnected(conn) {
   }
 
   viewers.add(conn);
-  conn.on('open', updateViewerCount);        // channel up → refresh the "(n open)" pill
-  conn.on('close', () => { viewers.delete(conn); updateViewerCount(); });
-  conn.on('error', (e) => {
-    lastSendError = ((e && (e.message || e.type)) || 'connection error').slice(0, 40);
+
+  conn.on('open', () => {
+    console.log('VIEWER CHANNEL OPEN:', conn.peer);
+    updateViewerCount();
+  });
+
+  conn.on('close', () => {
+    console.log('VIEWER CONNECTION CLOSED:', conn.peer);
     viewers.delete(conn);
     updateViewerCount();
   });
+
+  conn.on('error', (err) => {
+    console.error('VIEWER CONNECTION ERROR:', err);
+    lastSendError = (err.message || err.type || 'connection error').slice(0, 40);
+    viewers.delete(conn);
+    updateViewerCount();
+  });
+
   updateViewerCount();
 
-  // a phone that joined after the recording still gets the most recent clip
-  const lateSend = () => { if (lastGifBlob) sendGifTo(conn, lastGifBlob); };
-  if (conn.open) lateSend(); else conn.once('open', lateSend);
+  // Send the latest GIF to late joiners
+  const lateSend = () => {
+    if (lastGifBlob) sendGifTo(conn, lastGifBlob);
+  };
+
+  if (conn.open) lateSend();
+  else conn.once('open', lateSend);
 
   startViewerPoll();
 }
 
+
 // watches every channel: repairs a missed "open", drops dead ones, refreshes
 // the pill so the screen shows the real ICE state while connecting
+
 function startViewerPoll() {
   if (viewerPoll) return;
+
   viewerPoll = setInterval(() => {
-    if (!viewers.size) { clearInterval(viewerPoll); viewerPoll = null; return; }
+    if (!viewers.size) {
+      clearInterval(viewerPoll);
+      viewerPoll = null;
+      return;
+    }
 
     for (const c of [...viewers]) {
       if (c.open) continue;
 
-      if (c.dataChannel && c.dataChannel.readyState === 'open') {
-        c._open = true;                      // PeerJS missed the event — claim it
+      if (c.dataChannel &&
+          c.dataChannel.readyState === 'open') {
+        c._open = true;
         c.emit('open');
         continue;
       }
-      if (c.peerConnection && c.peerConnection.connectionState === 'failed') {
+
+      if (c.peerConnection &&
+          c.peerConnection.connectionState === 'failed') {
         viewers.delete(c);
         try { c.close(); } catch (e) {}
       }
     }
+
     updateViewerCount();
   }, 1500);
 }
+
 
 // resolves true once the data channel is actually usable, false if it never opens
 function whenOpen(conn, ms = 6000) {
@@ -429,7 +460,7 @@ async function sendGifTo(conn, blob) {
 
   try {
     conn.send({ type: 'gif-meta', size: blob.size });
-    const CHUNK = 64 * 1024;
+    const CHUNK = 16 * 1024;
     for (let i = 0; i < blob.size; i += CHUNK) {
       conn.send(await blob.slice(i, i + CHUNK).arrayBuffer());
     }
@@ -444,28 +475,36 @@ async function sendGifTo(conn, blob) {
 }
 
 async function deliverGifToViewers(blob) {
-  lastGifBlob = blob;                       // remember it — late joiners get it too
-  if (blob !== lastSentBlob) { lastSentBlob = blob; sendAttempts = 0; }
+  lastGifBlob = blob;
 
-  if (!viewers.size) {
-    setStatus('Waiting for phones… (open the page on your phone)');
+  const targets = [...viewers];
+
+  if (!targets.length) {
+    setStatus('Waiting for phones…');
     return;
   }
 
-  // one phone at a time — four simultaneous uploads would choke the wifi
+  if (blob !== lastSentBlob) {
+    lastSentBlob = blob;
+    sendAttempts = 0;
+  }
+
   let sent = 0;
-  for (const conn of [...viewers]) {
+
+  for (const conn of targets) {
     if (await sendGifTo(conn, blob)) sent++;
   }
 
-  if (sent === viewers.size) {
-    setStatus('Sent to ' + sent + ' phone' + (sent > 1 ? 's' : '') + ' ✓', '#b8f5c0');
+  if (sent === targets.length) {
+    setStatus(
+      'Sent to ' + sent + ' phones ✓',
+      '#b8f5c0'
+    );
     return;
   }
 
-  // some (or all) failed — try again shortly, up to 3 attempts
   if (++sendAttempts < 3) {
-    setStatus('Send ' + sent + '/' + viewers.size + ' — retrying… (' + lastSendError + ')');
+    setStatus('Send ' + sent + '/' + targets.length + ' — retrying…');
     setTimeout(() => deliverGifToViewers(blob), 3000);
   } else {
     setStatus('Send failed: ' + lastSendError);
@@ -544,10 +583,21 @@ function dialRecorder() {
     }
 
     const pc = conn.peerConnection;
-    const ice = pc ? (pc.iceConnectionState || 'new') : 'no link';
-    if (ice === 'failed') { giveUp('No route to recorder (ice failed)'); return; }
-    viewerStatus = 'Connecting… ice: ' + ice;
-  }, 1000);
+    const ice = pc ? pc.iceConnectionState : 'no link';
+    const connection = pc ? pc.connectionState : 'no peer connection';
+    const signaling = pc ? pc.signalingState : 'no signaling';
+
+    viewerStatus =
+      'ICE: ' + ice +
+      ' | Connection: ' + connection +
+      ' | Signal: ' + signaling;
+
+if (ice === 'failed' || connection === 'failed') {
+  giveUp('Connection failed — redialing…');
+  return;
+}
+
+}, 1000); // CLOSE THE ICE POLLING FUNCTION
 
   function giveUp(why) {
     clearInterval(icePoll);
