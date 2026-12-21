@@ -68,6 +68,64 @@ function setup() {
   resolveRoleByRace();
 }
 
+function debugPeerConnection(conn, label) {
+  console.log(label, 'PEER:', conn.peer);
+
+  const check = () => {
+    const pc = conn.peerConnection;
+
+    if (pc && !conn._iceDebugAdded) {
+  conn._iceDebugAdded = true;
+
+  pc.addEventListener('icecandidate', (event) => {
+    if (event.candidate) {
+      console.log('ICE CANDIDATE:', {
+        type: event.candidate.type,
+        protocol: event.candidate.protocol,
+        address: event.candidate.address
+      });
+    } else {
+      console.log('ICE GATHERING COMPLETE');
+    }
+  });
+
+  pc.addEventListener('icecandidateerror', (event) => {
+    console.error('ICE SERVER ERROR:', {
+      url: event.url,
+      code: event.errorCode,
+      message: event.errorText
+    });
+  });
+}
+
+    if (!pc) {
+      console.log(label, 'PeerConnection not created yet');
+      return;
+    }
+
+    console.log(label, {
+      ice: pc.iceConnectionState,
+      connection: pc.connectionState,
+      gathering: pc.iceGatheringState,
+      signaling: pc.signalingState
+    });
+  };
+
+  const checkPC = () => {
+    const pc = conn.peerConnection;
+    if (!pc) return;
+
+    pc.addEventListener('iceconnectionstatechange', check);
+    pc.addEventListener('connectionstatechange', check);
+    pc.addEventListener('icegatheringstatechange', check);
+    check();
+  };
+
+  checkPC();
+  setTimeout(checkPC, 1000);
+  setTimeout(check, 3000);
+}
+
 function initRole() {
   if(ROLE === 'view'){setupViewer(); return;}
   ensureRecorderLock(); 
@@ -391,7 +449,27 @@ function setStatus(message, color) {
 // ── sender: push the clip to every phone that is connected ─────────
 
 function onViewerConnected(conn) {
+  debugPeerConnection(conn, 'RECORDER');
   console.log('VIEWER CONNECTED:', conn.peer);
+  conn.on('iceStateChanged', () => {
+  console.log(
+    'RECORDER ICE:',
+    conn.peerConnection?.iceConnectionState
+  );
+});
+
+if (conn.peerConnection) {
+  conn.peerConnection.addEventListener(
+    'icecandidateerror',
+    (event) => {
+      console.error('ICE CANDIDATE ERROR:', {
+        url: event.url,
+        code: event.errorCode,
+        text: event.errorText
+      });
+    }
+  );
+}
 
   // Remove stale connections from the same phone
   for (const old of [...viewers]) {
@@ -450,13 +528,6 @@ function startViewerPoll() {
 
     for (const c of [...viewers]) {
       if (c.open) continue;
-
-      if (c.dataChannel &&
-          c.dataChannel.readyState === 'open') {
-        c._open = true;
-        c.emit('open');
-        continue;
-      }
 
       if (c.peerConnection) {
         console.log(
@@ -613,10 +684,13 @@ function dialRecorder() {
   }
 
   const conn = peer.connect(RECORDER_ID, {
-    reliable: true
+    reliable: true,
+    serialization: 'binary',
+    metadata: { type: 'gif-viewer' }
   });
 
   viewerConn = conn;
+  debugPeerConnection(conn, 'VIEWER');
   conn.gifParts = [];
 
   let finished = false;
