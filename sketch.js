@@ -439,7 +439,7 @@ function startViewerPoll() {
 
 
 // resolves true once the data channel is actually usable, false if it never opens
-function whenOpen(conn, ms = 6000) {
+function whenOpen(conn, ms = 20000) {
   if (!conn) return Promise.resolve(false);
   if (conn.open) return Promise.resolve(true);
   return new Promise((resolve) => {
@@ -568,7 +568,35 @@ function dialRecorder() {
   }
 
   const conn = peer.connect(RECORDER_ID, { reliable: true });
+  conn.on('open', () => {
+  console.log('DATA CHANNEL OPEN');
+});
+
+conn.on('error', (err) => {
+  console.error('DATA CHANNEL ERROR:', err);
+});
+
+conn.on('close', () => {
+  console.log('DATA CHANNEL CLOSED');
+});
+
+conn.on('iceStateChanged', (state) => {
+  console.log('ICE STATE:', state);
+});
   viewerConn = conn;
+  setTimeout(() => {
+  const pc = conn.peerConnection;
+
+  if (pc) {
+    console.log('CONNECTION REPORT:', {
+      ice: pc.iceConnectionState,
+      connection: pc.connectionState,
+      signaling: pc.signalingState,
+      gathering: pc.iceGatheringState,
+      dataChannel: conn.dataChannel?.readyState
+    });
+  }
+}, 5000);
   conn.gifParts = [];                       // per-connection, so a reconnect can't interleave
 
   // watch the handshake: shows the ICE state on screen, and gives up if it dies
@@ -611,7 +639,7 @@ if (ice === 'failed' || connection === 'failed') {
   }
 
   // no answer in 12s → tear down and try again (ICE over cellular can be slow)
-  const openTimer = setTimeout(() => giveUp('No answer — redialing…'), 12000);
+  const openTimer = setTimeout(() => giveUp('No answer — redialing…'), 30000);
 
   conn.on('open', () => {
     clearInterval(icePoll);
