@@ -107,33 +107,57 @@ function finishRole(role) {
   initRole();
 }
 
+
 function resolveRoleByRace() {
   let attempts = 0;
   let resolved = false;
+
   const attempt = () => {
+    if (resolved) return;
+
     const lock = new Peer(RECORDER_ID, { config: ICE_CONFIG });
-    lock.on('connection', onViewerConnected);   // phones dial in → track them
+
+    lock.on('connection', onViewerConnected);
+
     lock.on('open', () => {
-      if(resolved) return;
+      if (resolved) return;
+
       resolved = true;
       peer = lock;
-      lock.on('disconnected', () => {try {lock.reconnect();} catch (e) {}});
+
+      console.log('RECORDER REGISTERED:', lock.id);
+
+      lock.on('disconnected', () => {
+        try {
+          lock.reconnect();
+        } catch (e) {}
+      });
+
       finishRole('record');
     });
+
     lock.on('error', (err) => {
-      if(resolved) return;
-      try { lock.destroy(); } catch (e) {}
-      if(err.type === 'unavailable-id') {
+      if (resolved) return;
+
+      console.error('RECORDER REGISTRATION ERROR:', err);
+
+      try {
+        lock.destroy();
+      } catch (e) {}
+
+      if (err.type === 'unavailable-id') {
         finishRole('view');
-      }else if (++attempts >= 6) {
+      } else if (++attempts >= 6) {
         finishRole(window.isMobile ? 'view' : 'record');
-      }else {
+      } else {
         setTimeout(attempt, 3000);
       }
     });
   };
+
   attempt();
 }
+
 
 function ensureRecorderLock() {               // recorder always holds the lock, race or not
   if (peer && !peer.destroyed) return;        // the race already won it → skip
@@ -141,8 +165,16 @@ function ensureRecorderLock() {               // recorder always holds the lock,
   peer = lock;                               // expose it (reconnect-on-visibility needs it)
   lock.on('connection', onViewerConnected);     // phones dial in → track them
   lock.on('open', () => {
-    lock.on('disconnected', () => { try { lock.reconnect(); } catch (e) {} });  // screen locked → re-claim
+  console.log('RECORDER REGISTERED:', lock.id);
+
+  setStatus('Recorder ready — waiting for phones…');
+
+  lock.on('disconnected', () => {
+    try {
+      lock.reconnect();
+    } catch (e) {}
   });
+});
   lock.on('error', (err) => {
     try { lock.destroy(); } catch (e) {}
     if (peer === lock) peer = null;
@@ -424,6 +456,15 @@ function startViewerPoll() {
         c._open = true;
         c.emit('open');
         continue;
+      }
+
+      if (c.peerConnection) {
+        console.log(
+          'RECORDER ICE:',
+          c.peerConnection.iceConnectionState,
+          'CONNECTION:',
+          c.peerConnection.connectionState
+        );
       }
 
       if (c.peerConnection &&
